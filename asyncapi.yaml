@@ -1,0 +1,95 @@
+asyncapi: 2.6.0
+info:
+  title: sales-service — eventos
+  version: 1.0.0
+  description: >-
+    sales-service PUBLICA estos eventos en el exchange `crm.events` (patrón Outbox, @facturero/outbox-relay). En el entregable 1
+    (cotizaciones) no consume nada. Todo payload lleva `organizationId` y, añadidos por el relay, actor, IP y request-id. Los importes van
+    en centavos como número. Hoy los consume la bitácora de auditoría (`audit.event.sales_*` en el frontend).
+channels:
+  sales.quote.created:
+    publish:
+      summary: Se creó una cotización en borrador
+      message:
+        payload:
+          allOf:
+            - $ref: '#/components/schemas/QuotePayload'
+            - type: object
+              properties:
+                lineCount: { type: integer }
+  sales.quote.updated:
+    publish:
+      summary: Se guardaron cambios en un borrador
+      message:
+        payload:
+          allOf:
+            - $ref: '#/components/schemas/QuotePayload'
+            - type: object
+              properties:
+                lineCount: { type: integer }
+  sales.quote.sent:
+    publish:
+      summary: Se marcó como enviada al cliente
+      message:
+        payload:
+          allOf:
+            - $ref: '#/components/schemas/QuotePayload'
+            - type: object
+              properties:
+                sentBy: { type: string, format: uuid }
+                supersededQuoteId: { type: string, format: uuid, nullable: true, description: Versión anterior que quedó reemplazada }
+  sales.quote.accepted:
+    publish:
+      summary: El cliente aceptó
+      message:
+        payload:
+          allOf:
+            - $ref: '#/components/schemas/QuotePayload'
+            - type: object
+              properties:
+                decidedBy: { type: string, format: uuid }
+  sales.quote.rejected:
+    publish:
+      summary: El cliente rechazó
+      message:
+        payload:
+          allOf:
+            - $ref: '#/components/schemas/QuotePayload'
+            - type: object
+              properties:
+                decidedBy: { type: string, format: uuid }
+                reason: { type: string, nullable: true }
+  sales.quote.revised:
+    publish:
+      summary: Se abrió una versión nueva en borrador
+      message:
+        payload:
+          allOf:
+            - $ref: '#/components/schemas/QuotePayload'
+            - type: object
+              properties:
+                fromQuoteId: { type: string, format: uuid }
+  sales.quote.discarded:
+    publish:
+      summary: Se descartó un borrador
+      message: { payload: { $ref: '#/components/schemas/QuotePayload' } }
+  sales.quote.expired:
+    publish:
+      summary: Una enviada pasó su fecha de validez sin decisión (proceso horario)
+      message: { payload: { $ref: '#/components/schemas/QuotePayload' } }
+components:
+  schemas:
+    QuotePayload:
+      type: object
+      required: [organizationId, quoteId, number, version, status]
+      properties:
+        organizationId: { type: string, format: uuid }
+        quoteId: { type: string, format: uuid }
+        number: { type: string, example: COT-2026-000001 }
+        version: { type: integer }
+        status: { type: string, enum: [draft, sent, accepted, rejected, expired, superseded] }
+        customerId: { type: string, format: uuid, nullable: true }
+        customerName: { type: string, nullable: true, description: Razón social del cliente o nombre del prospecto }
+        totalCents: { type: integer }
+        currency: { type: string }
+        validUntil: { type: string, format: date }

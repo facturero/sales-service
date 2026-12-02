@@ -1,0 +1,315 @@
+openapi: 3.0.3
+info:
+  title: sales-service
+  version: 1.0.0
+  description: >
+    Ventas completas (fase 4 del plan ERP). Entregable 1: cotizaciones. Diseño y decisiones en la ficha `servicios/sales-service.md`
+    de la bóveda.
+
+    Todas las rutas pasan por el gateway (`ANY /sales/quotes/*`, módulo `crm.quotes`), que inyecta `X-Organization-Id`, `X-User-Id`,
+    `X-Country-Code` y `X-Permissions`. Leer exige `quote:read`; crear, editar, enviar, aceptar, rechazar, revisar y descartar exigen
+    `quote:manage`. Una cotización de otra organización responde 404.
+
+    Importes en centavos (enteros). Cada línea se calcula EXACTAMENTE como billing-service calcula una línea de factura (precio con o sin
+    IVA incluido según el producto, impuestos de tax-service), para que la factura que salga de la cotización diga lo mismo.
+
+    Concurrencia: `PUT` exige `expectedVersion` (la `rowVersion` abierta); si otra persona guardó antes, 409 `VERSION_CONFLICT` con
+    `currentVersion`.
+servers:
+  - url: http://localhost:3023
+paths:
+  /health:
+    get:
+      summary: Salud del servicio
+      security: []
+      responses:
+        '200': { description: OK }
+
+  /sales/quotes:
+    get:
+      summary: Cotizaciones vigentes (sin las versiones reemplazadas salvo que se pidan), de la más reciente a la más antigua
+      x-required-permission: quote:read
+      parameters:
+        - { in: query, name: status, schema: { $ref: '#/components/schemas/QuoteStatus' } }
+        - { in: query, name: customerId, schema: { type: string, format: uuid } }
+        - { in: query, name: search, schema: { type: string }, description: Número, cliente o prospecto }
+        - { in: query, name: includeSuperseded, schema: { type: boolean, default: false } }
+        - { in: query, name: limit, schema: { type: integer, default: 50, maximum: 200 } }
+        - { in: query, name: offset, schema: { type: integer, default: 0 } }
+      responses:
+        '200':
+          description: Página de cotizaciones
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/QuoteSummary' } }
+                  total: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      summary: Crear una cotización en borrador (número `COT-AAAA-NNNNNN`, validez de 15 días por defecto)
+      x-required-permission: quote:manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/QuoteInput' }
+      responses:
+        '201': { description: Creada, content: { application/json: { schema: { $ref: '#/components/schemas/Quote' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '503': { description: 'CATALOG_UNAVAILABLE: product-service, tax-service o customer-service no respondieron' }
+
+  /sales/quotes/summary:
+    get:
+      summary: Indicadores del widget de Inicio
+      x-required-permission: quote:read
+      responses:
+        '200':
+          description: Conteos por estado y totales
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  draft: { type: integer }
+                  sent: { type: integer }
+                  accepted: { type: integer }
+                  rejected: { type: integer }
+                  expired: { type: integer }
+                  openTotalCents: { type: integer, description: Suma de las enviadas abiertas }
+                  expiringSoon: { type: integer, description: Enviadas que vencen en los próximos 7 días }
+                  acceptedThisMonthCents: { type: integer }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /sales/quotes/{id}:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+    get:
+      summary: Una cotización con sus líneas y el resumen de todas sus versiones
+      x-required-permission: quote:read
+      responses:
+        '200':
+          description: Detalle
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Quote'
+                  - type: object
+                    properties:
+                      versions:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            id: { type: string, format: uuid }
+                            version: { type: integer }
+                            status: { $ref: '#/components/schemas/QuoteStatus' }
+                            totalCents: { type: integer }
+                            sentAt: { type: string, format: date-time, nullable: true }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      summary: Reemplazar cabecera y líneas de un borrador
+      x-required-permission: quote:manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/QuoteInput'
+                - type: object
+                  required: [expectedVersion]
+                  properties:
+                    expectedVersion: { type: integer, description: La rowVersion que la pantalla tenía abierta }
+      responses:
+        '200': { description: Guardada, content: { application/json: { schema: { $ref: '#/components/schemas/Quote' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: 'VERSION_CONFLICT (con currentVersion) o INVALID_QUOTE_STATE (ya no es un borrador)' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      summary: Descartar un borrador (la versión 1 sin enviar o una revisión que no se envió)
+      x-required-permission: quote:manage
+      responses:
+        '204': { description: Descartado }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: 'INVALID_QUOTE_STATE: solo se descarta un borrador' }
+
+  /sales/quotes/{id}/send:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+    post:
+      summary: Marcar como enviada (exige líneas, destinatario y validez vigente). Si es una revisión, la versión anterior abierta pasa a «reemplazada»
+      x-required-permission: quote:manage
+      responses:
+        '200': { description: Enviada, content: { application/json: { schema: { $ref: '#/components/schemas/Quote' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: 'INVALID_QUOTE_STATE: ya se envió' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /sales/quotes/{id}/accept:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+    post:
+      summary: El cliente aceptó (vale para una enviada o una vencida)
+      x-required-permission: quote:manage
+      responses:
+        '200': { description: Aceptada, content: { application/json: { schema: { $ref: '#/components/schemas/Quote' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: 'INVALID_QUOTE_STATE' }
+
+  /sales/quotes/{id}/reject:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+    post:
+      summary: El cliente rechazó (vale para una enviada o una vencida), con motivo opcional
+      x-required-permission: quote:manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: { type: string, maxLength: 500, nullable: true }
+      responses:
+        '200': { description: Rechazada, content: { application/json: { schema: { $ref: '#/components/schemas/Quote' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: 'INVALID_QUOTE_STATE' }
+
+  /sales/quotes/{id}/revise:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+    post:
+      summary: Abrir la versión siguiente en borrador (mismo número, mismas líneas, misma duración de validez desde hoy)
+      x-required-permission: quote:manage
+      responses:
+        '201': { description: Versión nueva, content: { application/json: { schema: { $ref: '#/components/schemas/Quote' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: 'REVISION_ALREADY_OPEN (con revisionId: la que ya está en borrador) o INVALID_QUOTE_STATE (no es la última versión, o es un borrador)'
+
+components:
+  responses:
+    Unauthorized: { description: 'Falta el contexto del gateway (organización o usuario)' }
+    Forbidden: { description: 'FORBIDDEN: permiso insuficiente' }
+    NotFound: { description: 'QUOTE_NOT_FOUND' }
+    ValidationError:
+      description: 'VALIDATION_ERROR (con details[].field, p. ej. lines.0.unitPrice), PRODUCT_NOT_FOUND, PRODUCT_DISABLED o CUSTOMER_NOT_FOUND'
+  schemas:
+    QuoteStatus:
+      type: string
+      enum: [draft, sent, accepted, rejected, expired, superseded]
+    QuoteLineInput:
+      type: object
+      required: [productId, quantity, unitPrice]
+      properties:
+        productId: { type: string, format: uuid }
+        description: { type: string, maxLength: 500, nullable: true, description: Sin descripción vale el nombre del producto }
+        quantity: { type: number, exclusiveMinimum: true, minimum: 0 }
+        unitPrice: { type: string, example: '11.50', description: 'Texto decimal; con IVA si el producto tiene el precio con IVA incluido' }
+        discountCents: { type: integer, minimum: 0 }
+    QuoteInput:
+      type: object
+      required: [lines]
+      properties:
+        customerId: { type: string, format: uuid, nullable: true }
+        prospectName: { type: string, maxLength: 255, nullable: true, description: Sin cliente del catálogo }
+        prospectEmail: { type: string, format: email, nullable: true }
+        establishmentId: { type: string, format: uuid, nullable: true }
+        issueDate: { type: string, format: date, nullable: true, description: Hoy por defecto }
+        validUntil: { type: string, format: date, nullable: true, description: Emisión + 15 días por defecto }
+        notes: { type: string, maxLength: 5000, nullable: true }
+        terms: { type: string, maxLength: 5000, nullable: true }
+        lines: { type: array, maxItems: 200, items: { $ref: '#/components/schemas/QuoteLineInput' } }
+    LineTax:
+      type: object
+      properties:
+        taxRateId: { type: string, format: uuid }
+        kind: { type: string }
+        rate: { type: string, example: '15.00' }
+        baseCents: { type: integer }
+        amountCents: { type: integer }
+    QuoteLine:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        position: { type: integer }
+        productId: { type: string, format: uuid }
+        productName: { type: string }
+        sku: { type: string, nullable: true }
+        description: { type: string }
+        quantity: { type: number }
+        unitPrice: { type: string, description: El precio escrito, como texto decimal }
+        enteredUnitPriceCents: { type: integer }
+        enteredDiscountCents: { type: integer }
+        priceIncludesTax: { type: boolean }
+        unitPriceCents: { type: integer, description: Sin impuestos }
+        discountCents: { type: integer, description: Sin impuestos }
+        subtotalCents: { type: integer }
+        taxCents: { type: integer }
+        totalCents: { type: integer }
+        taxes: { type: array, items: { $ref: '#/components/schemas/LineTax' } }
+    QuoteSummary:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        number: { type: string, example: COT-2026-000001 }
+        version: { type: integer }
+        status: { $ref: '#/components/schemas/QuoteStatus' }
+        customerId: { type: string, format: uuid, nullable: true }
+        customerName: { type: string, nullable: true }
+        isProspect: { type: boolean }
+        issueDate: { type: string, format: date }
+        validUntil: { type: string, format: date }
+        currency: { type: string }
+        totalCents: { type: integer }
+        lineCount: { type: integer }
+        sentAt: { type: string, format: date-time, nullable: true }
+        decidedAt: { type: string, format: date-time, nullable: true }
+        updatedAt: { type: string, format: date-time }
+    Quote:
+      allOf:
+        - $ref: '#/components/schemas/QuoteSummary'
+        - type: object
+          properties:
+            rootQuoteId: { type: string, format: uuid }
+            previousQuoteId: { type: string, format: uuid, nullable: true }
+            customer:
+              type: object
+              nullable: true
+              description: Datos del cliente congelados al guardar
+              properties:
+                businessName: { type: string }
+                tradeName: { type: string, nullable: true }
+                identification: { type: string, nullable: true }
+                email: { type: string, nullable: true }
+                phone: { type: string, nullable: true }
+            prospectName: { type: string, nullable: true }
+            prospectEmail: { type: string, nullable: true }
+            establishmentId: { type: string, format: uuid, nullable: true }
+            countryCode: { type: string }
+            notes: { type: string, nullable: true }
+            terms: { type: string, nullable: true }
+            subtotalCents: { type: integer }
+            discountCents: { type: integer }
+            taxCents: { type: integer }
+            taxTotals:
+              type: array
+              items:
+                type: object
+                properties:
+                  kind: { type: string }
+                  rate: { type: string }
+                  baseCents: { type: integer }
+                  amountCents: { type: integer }
+            lines: { type: array, items: { $ref: '#/components/schemas/QuoteLine' } }
+            createdBy: { type: string, format: uuid }
+            sentBy: { type: string, format: uuid, nullable: true }
+            decidedBy: { type: string, format: uuid, nullable: true }
+            decisionReason: { type: string, nullable: true }
+            rowVersion: { type: integer }
+            createdAt: { type: string, format: date-time }

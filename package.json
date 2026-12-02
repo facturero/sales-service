@@ -1,0 +1,51 @@
+{
+  "name": "sales-service",
+  "version": "1.0.0",
+  "description": "Ventas completas (fase 4 del plan ERP): cotizaciones, pedidos, despachos con guía de remisión, listas de precios y factura desde el pedido.",
+  "license": "UNLICENSED",
+  "private": true,
+  "main": "dist/main.js",
+  "scripts": {
+    "dev": "tsx watch src/main.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/main.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "verify:openapi": "node scripts/check-openapi-routes.mjs",
+    "verify:asyncapi": "node scripts/check-asyncapi-events.mjs",
+    "db:migrate": "sequelize-cli db:migrate",
+    "db:migrate:undo": "sequelize-cli db:migrate:undo"
+  },
+  "dependencies": {
+    "@facturero/outbox-relay": "^0.2.3",
+    "@hono/node-server": "^2.1.9",
+    "@hono/otel": "^1.3.0",
+    "@opentelemetry/api": "^1.10.0",
+    "@opentelemetry/exporter-metrics-otlp-http": "^0.301.2",
+    "@opentelemetry/exporter-trace-otlp-http": "^0.301.2",
+    "@opentelemetry/instrumentation-http": "^0.301.2",
+    "@opentelemetry/instrumentation-mysql2": "^0.71.0",
+    "@opentelemetry/instrumentation-sequelize": "^0.18.0",
+    "@opentelemetry/instrumentation-undici": "^0.35.1",
+    "@opentelemetry/resources": "^3.1.1",
+    "@opentelemetry/sdk-metrics": "^3.1.1",
+    "@opentelemetry/sdk-node": "^0.301.2",
+    "dotenv": "^16.4.7",
+    "hono": "^4.6.14",
+    "mysql2": "^3.11.5",
+    "sequelize": "^6.37.5",
+    "sequelize-cli": "^6.6.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^5.1.1"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "type": "module"
+}
