@@ -16,6 +16,11 @@ const schema = z.object({
   PRODUCT_SERVICE_URL: z.string().default('http://product-service-node:3006'),
   TAX_SERVICE_URL: z.string().default('http://tax-service:3005'),
   CUSTOMER_SERVICE_URL: z.string().default('http://customer-service-node:3004'),
+  // Pedidos (entregable 2): al confirmar se lee el cupo en tesorería (solo si la organización tiene cuentas por cobrar, que dice el
+  // catálogo de módulos) y se aparta el stock en inventario.
+  TREASURY_SERVICE_URL: z.string().default('http://treasury-service-node:3018'),
+  PLUGIN_CATALOG_SERVICE_URL: z.string().default('http://plugin-catalog-service:3011'),
+  INVENTORY_SERVICE_URL: z.string().default('http://inventory-service-node:3013'),
   // Zona horaria con la que se decide qué cotización venció «hoy» (igual que ORG_TIMEZONE de tesorería y proyectos).
   ORG_TIMEZONE: z.string().default('America/Guayaquil'),
   // 0 apaga el proceso que pasa a «vencida» las cotizaciones enviadas fuera de plazo (pruebas, réplicas extra).

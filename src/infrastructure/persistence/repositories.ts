@@ -2,15 +2,30 @@ import { withActor } from '@facturero/outbox-relay';
 import { Op, QueryTypes, type Transaction, type WhereOptions } from 'sequelize';
 import type { UnitOfWorkGateway, WriteUnitOfWork } from '../../application/ports.js';
 import type {
+  CreditLockRepository,
   DomainEvent,
+  OrderRepository,
+  OrderSummary,
   OutboxRepository,
   QuoteRepository,
   QuoteSummary,
   Repositories,
   SequenceRepository,
 } from '../../domain/repositories.js';
-import type { CustomerSnapshot, LineTax, Quote, QuoteLine, QuoteStatus, TaxTotal } from '../../domain/types.js';
-import { OutboxModel, QuoteLineModel, QuoteModel, SequenceModel } from './models.js';
+import type {
+  CreditCheck,
+  CustomerSnapshot,
+  LineTax,
+  OrderLine,
+  OrderStatus,
+  OrderStockInfo,
+  Quote,
+  QuoteLine,
+  QuoteStatus,
+  SalesOrder,
+  TaxTotal,
+} from '../../domain/types.js';
+import { OutboxModel, QuoteLineModel, QuoteModel, SalesOrderLineModel, SalesOrderModel, SequenceModel } from './models.js';
 import { sequelize } from './sequelize.js';
 
 // ── Mapeo ────────────────────────────────────────────────────────────────────
@@ -272,6 +287,256 @@ function quoteRepository(tx?: Transaction): QuoteRepository {
   };
 }
 
+// ── Pedidos ──────────────────────────────────────────────────────────────────
+
+function toOrderLine(m: SalesOrderLineModel): OrderLine {
+  return {
+    id: m.id,
+    position: m.position,
+    productId: m.product_id,
+    productName: m.product_name,
+    sku: m.sku,
+    description: m.description,
+    quantity: Number(m.quantity),
+    quantityReserved: Number(m.quantity_reserved),
+    enteredUnitPriceCents: Number(m.entered_unit_price_cents),
+    enteredDiscountCents: Number(m.entered_discount_cents),
+    priceIncludesTax: Boolean(m.price_includes_tax),
+    unitPriceCents: Number(m.unit_price_cents),
+    discountCents: Number(m.discount_cents),
+    subtotalCents: Number(m.subtotal_cents),
+    taxCents: Number(m.tax_cents),
+    totalCents: Number(m.total_cents),
+    taxes: json<LineTax[]>(m.taxes),
+  };
+}
+
+function toOrder(m: SalesOrderModel, lines: SalesOrderLineModel[]): SalesOrder {
+  return {
+    id: m.id,
+    organizationId: m.organization_id,
+    number: m.number,
+    status: m.status as OrderStatus,
+    quoteId: m.quote_id,
+    quoteNumber: m.quote_number,
+    customerId: m.customer_id,
+    customer: json<CustomerSnapshot>(m.customer_snapshot),
+    establishmentId: m.establishment_id,
+    warehouseId: m.warehouse_id,
+    issueDate: m.issue_date,
+    promisedDate: m.promised_date,
+    deliveryAddress: m.delivery_address,
+    currency: m.currency,
+    countryCode: m.country_code,
+    notes: m.notes,
+    lines: [...lines].sort((a, b) => a.position - b.position).map(toOrderLine),
+    subtotalCents: Number(m.subtotal_cents),
+    discountCents: Number(m.discount_cents),
+    taxCents: Number(m.tax_cents),
+    totalCents: Number(m.total_cents),
+    taxTotals: json<TaxTotal[]>(m.tax_totals),
+    creditCheck: m.credit_check ? json<CreditCheck>(m.credit_check) : null,
+    creditOverrideBy: m.credit_override_by,
+    creditOverrideReason: m.credit_override_reason,
+    stock: m.stock_info ? json<OrderStockInfo>(m.stock_info) : null,
+    createdBy: m.created_by,
+    confirmedAt: m.confirmed_at,
+    confirmedBy: m.confirmed_by,
+    cancelledAt: m.cancelled_at,
+    cancelledBy: m.cancelled_by,
+    cancelReason: m.cancel_reason,
+    closedAt: m.closed_at,
+    closedBy: m.closed_by,
+    closeReason: m.close_reason,
+    rowVersion: m.row_version,
+    createdAt: m.created_at,
+    updatedAt: m.updated_at,
+  };
+}
+
+function orderRow(o: SalesOrder) {
+  return {
+    id: o.id,
+    organization_id: o.organizationId,
+    number: o.number,
+    status: o.status,
+    quote_id: o.quoteId,
+    quote_number: o.quoteNumber,
+    customer_id: o.customerId,
+    customer_snapshot: o.customer,
+    establishment_id: o.establishmentId,
+    warehouse_id: o.warehouseId,
+    issue_date: o.issueDate,
+    promised_date: o.promisedDate,
+    delivery_address: o.deliveryAddress,
+    currency: o.currency,
+    country_code: o.countryCode,
+    notes: o.notes,
+    subtotal_cents: o.subtotalCents,
+    discount_cents: o.discountCents,
+    tax_cents: o.taxCents,
+    total_cents: o.totalCents,
+    tax_totals: o.taxTotals,
+    credit_check: o.creditCheck,
+    credit_override_by: o.creditOverrideBy,
+    credit_override_reason: o.creditOverrideReason,
+    stock_info: o.stock,
+    created_by: o.createdBy,
+    confirmed_at: o.confirmedAt,
+    confirmed_by: o.confirmedBy,
+    cancelled_at: o.cancelledAt,
+    cancelled_by: o.cancelledBy,
+    cancel_reason: o.cancelReason,
+    closed_at: o.closedAt,
+    closed_by: o.closedBy,
+    close_reason: o.closeReason,
+    row_version: o.rowVersion,
+    created_at: o.createdAt,
+    updated_at: o.updatedAt,
+  };
+}
+
+function orderLineRow(orderId: string, l: OrderLine) {
+  // Las mismas columnas que la línea de cotización (mismo cálculo), colgadas del pedido.
+  const { quote_id: _quoteId, ...line } = lineRow(orderId, l);
+  return { ...line, order_id: orderId, quantity_reserved: String(l.quantityReserved) };
+}
+
+function orderRepository(tx?: Transaction): OrderRepository {
+  const withLines = async (rows: SalesOrderModel[]): Promise<SalesOrder[]> => {
+    if (rows.length === 0) return [];
+    const lines = await SalesOrderLineModel.findAll({ where: { order_id: rows.map((r) => r.id) }, transaction: tx });
+    const byOrder = new Map<string, SalesOrderLineModel[]>();
+    for (const l of lines) byOrder.set(l.order_id, [...(byOrder.get(l.order_id) ?? []), l]);
+    return rows.map((r) => toOrder(r, byOrder.get(r.id) ?? []));
+  };
+
+  return {
+    async findById(organizationId, id) {
+      const row = await SalesOrderModel.findOne({ where: { organization_id: organizationId, id }, transaction: tx });
+      return row ? (await withLines([row]))[0] : null;
+    },
+
+    async findByIdForUpdate(organizationId, id) {
+      if (!tx) throw new Error('findByIdForUpdate exige una transacción');
+      const row = await SalesOrderModel.findOne({ where: { organization_id: organizationId, id }, transaction: tx, lock: tx.LOCK.UPDATE });
+      return row ? (await withLines([row]))[0] : null;
+    },
+
+    async list(organizationId, filter, page) {
+      const and: WhereOptions[] = [{ organization_id: organizationId }];
+      if (filter.status) and.push({ status: filter.status });
+      if (filter.customerId) and.push({ customer_id: filter.customerId });
+      if (filter.quoteId) and.push({ quote_id: filter.quoteId });
+      if (filter.search?.trim()) {
+        const like = `%${filter.search.trim().replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+        and.push({
+          [Op.or]: [
+            { number: { [Op.like]: like } },
+            { quote_number: { [Op.like]: like } },
+            sequelize.where(sequelize.fn('JSON_UNQUOTE', sequelize.fn('JSON_EXTRACT', sequelize.col('customer_snapshot'), '$.businessName')), {
+              [Op.like]: like,
+            }),
+          ],
+        });
+      }
+      const { rows, count } = await SalesOrderModel.findAndCountAll({
+        where: { [Op.and]: and },
+        order: [
+          ['issue_date', 'DESC'],
+          ['number', 'DESC'],
+        ],
+        limit: page.limit,
+        offset: page.offset,
+        transaction: tx,
+      });
+      return { items: await withLines(rows), total: count };
+    },
+
+    async findActiveByQuote(organizationId, quoteId) {
+      const row = await SalesOrderModel.findOne({
+        where: { organization_id: organizationId, quote_id: quoteId, status: { [Op.ne]: 'cancelled' } },
+        transaction: tx,
+      });
+      return row ? (await withLines([row]))[0] : null;
+    },
+
+    async committedForCustomer(organizationId, customerId, excludeOrderId) {
+      // Dentro de la confirmación se llama tras el cerrojo del cliente (customer_credit_locks): ninguna otra confirmación del mismo
+      // cliente puede cambiar esta suma hasta el commit.
+      const [row] = await sequelize.query<{ total: number | string | null }>(
+        `SELECT COALESCE(SUM(total_cents), 0) AS total
+           FROM sales_orders
+          WHERE organization_id = :organizationId AND customer_id = :customerId AND status = 'confirmed' AND id <> :excludeOrderId`,
+        { replacements: { organizationId, customerId, excludeOrderId }, type: QueryTypes.SELECT, transaction: tx },
+      );
+      return Number(row?.total ?? 0);
+    },
+
+    async save(order) {
+      // Por clave primaria, nunca `upsert` (ver persistence-guard.test.ts): las líneas se reemplazan enteras.
+      const existing = await SalesOrderModel.findByPk(order.id, { transaction: tx });
+      if (existing) await existing.update(orderRow(order), { transaction: tx });
+      else await SalesOrderModel.create(orderRow(order), { transaction: tx });
+      await SalesOrderLineModel.destroy({ where: { order_id: order.id }, transaction: tx });
+      if (order.lines.length) {
+        await SalesOrderLineModel.bulkCreate(order.lines.map((l) => orderLineRow(order.id, l)), { transaction: tx });
+      }
+    },
+
+    async delete(organizationId, id) {
+      await SalesOrderLineModel.destroy({ where: { order_id: id }, transaction: tx });
+      await SalesOrderModel.destroy({ where: { organization_id: organizationId, id }, transaction: tx });
+    },
+
+    async summary(organizationId, range) {
+      const counts = await sequelize.query<{ status: string; n: number; total: number }>(
+        `SELECT status, COUNT(*) AS n, COALESCE(SUM(total_cents), 0) AS total
+           FROM sales_orders WHERE organization_id = :organizationId
+          GROUP BY status`,
+        { replacements: { organizationId }, type: QueryTypes.SELECT, transaction: tx },
+      );
+      const [extra] = await sequelize.query<{ overdue: number; confirmed: number }>(
+        `SELECT
+           SUM(CASE WHEN status = 'confirmed' AND promised_date < :today THEN 1 ELSE 0 END) AS overdue,
+           COALESCE(SUM(CASE WHEN status IN ('confirmed', 'closed') AND confirmed_at >= :since THEN total_cents ELSE 0 END), 0) AS confirmed
+         FROM sales_orders WHERE organization_id = :organizationId`,
+        { replacements: { organizationId, today: range.today, since: range.confirmedSince }, type: QueryTypes.SELECT, transaction: tx },
+      );
+      const by = (status: string) => counts.find((c) => c.status === status);
+      const summary: OrderSummary = {
+        draft: Number(by('draft')?.n ?? 0),
+        confirmed: Number(by('confirmed')?.n ?? 0),
+        cancelled: Number(by('cancelled')?.n ?? 0),
+        closed: Number(by('closed')?.n ?? 0),
+        confirmedTotalCents: Number(by('confirmed')?.total ?? 0),
+        overdue: Number(extra?.overdue ?? 0),
+        confirmedThisMonthCents: Number(extra?.confirmed ?? 0),
+      };
+      return summary;
+    },
+  };
+}
+
+function creditLockRepository(tx?: Transaction): CreditLockRepository {
+  return {
+    async lock(organizationId, customerId) {
+      if (!tx) throw new Error('creditLocks.lock exige una transacción');
+      // INSERT IGNORE crea la fila la primera vez (sin pisar nada: no hay columnas que actualizar) y el SELECT ... FOR UPDATE la
+      // bloquea hasta el commit. Dos primeras confirmaciones simultáneas pueden chocar en un deadlock: la transacción se reintenta
+      // entera (isRetryable), ya con la fila creada.
+      await sequelize.query('INSERT IGNORE INTO customer_credit_locks (organization_id, customer_id) VALUES (:organizationId, :customerId)', {
+        replacements: { organizationId, customerId },
+        transaction: tx,
+      });
+      await sequelize.query(
+        'SELECT customer_id FROM customer_credit_locks WHERE organization_id = :organizationId AND customer_id = :customerId FOR UPDATE',
+        { replacements: { organizationId, customerId }, type: QueryTypes.SELECT, transaction: tx },
+      );
+    },
+  };
+}
+
 function sequenceRepository(tx?: Transaction): SequenceRepository {
   return {
     async next(organizationId, docType, year) {
@@ -314,6 +579,8 @@ function outboxRepository(tx?: Transaction): OutboxRepository {
 export function buildRepositories(tx?: Transaction): Repositories {
   return {
     quotes: quoteRepository(tx),
+    orders: orderRepository(tx),
+    creditLocks: creditLockRepository(tx),
     sequences: sequenceRepository(tx),
     outbox: outboxRepository(tx),
   };
@@ -324,12 +591,16 @@ export const readOnlyRepositories: Repositories = buildRepositories();
 
 class SequelizeUnitOfWork implements WriteUnitOfWork {
   readonly quotes;
+  readonly orders;
+  readonly creditLocks;
   readonly sequences;
   readonly outbox;
 
   constructor(private readonly tx: Transaction) {
     const repos = buildRepositories(tx);
     this.quotes = repos.quotes;
+    this.orders = repos.orders;
+    this.creditLocks = repos.creditLocks;
     this.sequences = repos.sequences;
     this.outbox = repos.outbox;
   }

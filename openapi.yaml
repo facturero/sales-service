@@ -3,8 +3,11 @@ info:
   title: sales-service
   version: 1.0.0
   description: >
-    Ventas completas (fase 4 del plan ERP). Entregable 1: cotizaciones. Diseño y decisiones en la ficha `servicios/sales-service.md`
-    de la bóveda.
+    Ventas completas (fase 4 del plan ERP). Entregable 1: cotizaciones. Entregable 2: pedidos con límite de crédito y reserva de stock.
+    Diseño y decisiones en la ficha `servicios/sales-service.md` de la bóveda y en IMPLEMENTATION.md.
+
+    Pedidos: el gateway enruta `ANY /sales/orders/*` con el módulo `sales.orders`. Leer exige `sales_order:read`; crear, editar,
+    confirmar, anular, cerrar y descartar exigen `sales_order:manage`; confirmar pasando el cupo exige además `credit_limit:override`.
 
     Todas las rutas pasan por el gateway (`ANY /sales/quotes/*`, módulo `crm.quotes`), que inyecta `X-Organization-Id`, `X-User-Id`,
     `X-Country-Code` y `X-Permissions`. Leer exige `quote:read`; crear, editar, enviar, aceptar, rechazar, revisar y descartar exigen
@@ -192,6 +195,175 @@ paths:
         '409':
           description: 'REVISION_ALREADY_OPEN (con revisionId: la que ya está en borrador) o INVALID_QUOTE_STATE (no es la última versión, o es un borrador)'
 
+  /sales/orders:
+    get:
+      summary: Pedidos, del más reciente al más antiguo
+      x-required-permission: sales_order:read
+      parameters:
+        - { in: query, name: status, schema: { $ref: '#/components/schemas/OrderStatus' } }
+        - { in: query, name: customerId, schema: { type: string, format: uuid } }
+        - { in: query, name: quoteId, schema: { type: string, format: uuid }, description: Pedidos que salieron de esa cotización }
+        - { in: query, name: search, schema: { type: string }, description: Número del pedido, de la cotización o nombre del cliente }
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { in: query, name: offset, schema: { type: integer, minimum: 0, default: 0 } }
+      responses:
+        '200':
+          description: Página de pedidos
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/OrderSummary' } }
+                  total: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      summary: Crear un pedido directo (borrador)
+      x-required-permission: sales_order:manage
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/OrderInput' } } }
+      responses:
+        '201': { description: Creado, content: { application/json: { schema: { $ref: '#/components/schemas/Order' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '503': { description: 'CATALOG_UNAVAILABLE: productos, impuestos o clientes no respondieron' }
+
+  /sales/orders/summary:
+    get:
+      summary: Indicadores del widget de Inicio (conteos por estado, comprometido, atrasados, confirmado del mes)
+      x-required-permission: sales_order:read
+      responses:
+        '200':
+          description: Resumen
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  draft: { type: integer }
+                  confirmed: { type: integer }
+                  cancelled: { type: integer }
+                  closed: { type: integer }
+                  confirmedTotalCents: { type: integer, description: Suma de los confirmados (comprometido sin facturar) }
+                  overdue: { type: integer, description: Confirmados con fecha de entrega ya pasada }
+                  confirmedThisMonthCents: { type: integer }
+
+  /sales/orders/from-quote:
+    post:
+      summary: Crear el pedido de una cotización aceptada (copia líneas y precios tal cual)
+      x-required-permission: sales_order:manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [quoteId]
+              properties:
+                quoteId: { type: string, format: uuid }
+      responses:
+        '201': { description: Creado, content: { application/json: { schema: { $ref: '#/components/schemas/Order' } } } }
+        '404': { description: 'QUOTE_NOT_FOUND' }
+        '409': { description: 'QUOTE_ALREADY_ORDERED (con orderId: el pedido vigente) o INVALID_ORDER_STATE (la cotización no está aceptada)' }
+        '422': { description: 'VALIDATION_ERROR: la cotización es de un prospecto (sin cliente del catálogo)' }
+
+  /sales/orders/{id}:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+    get:
+      summary: Un pedido con sus líneas, la revisión de crédito y lo apartado en inventario
+      x-required-permission: sales_order:read
+      responses:
+        '200': { description: Pedido, content: { application/json: { schema: { $ref: '#/components/schemas/Order' } } } }
+        '404': { description: 'ORDER_NOT_FOUND' }
+    put:
+      summary: Reemplazar cabecera y líneas de un borrador
+      x-required-permission: sales_order:manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/OrderInput'
+                - type: object
+                  required: [expectedVersion]
+                  properties:
+                    expectedVersion: { type: integer, minimum: 1 }
+      responses:
+        '200': { description: Guardado, content: { application/json: { schema: { $ref: '#/components/schemas/Order' } } } }
+        '404': { description: 'ORDER_NOT_FOUND' }
+        '409': { description: 'VERSION_CONFLICT (con currentVersion) o INVALID_ORDER_STATE (ya no es borrador)' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      summary: Descartar un borrador
+      x-required-permission: sales_order:manage
+      responses:
+        '204': { description: Descartado }
+        '404': { description: 'ORDER_NOT_FOUND' }
+        '409': { description: 'INVALID_ORDER_STATE: un pedido confirmado se anula, no se descarta' }
+
+  /sales/orders/{id}/confirm:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+    post:
+      summary: Confirmar un borrador (revisa el cupo de crédito y aparta el stock)
+      description: >
+        Si la organización tiene `finance.accounts_receivable_payable` y el cliente tiene cupo, suma saldo en cartera + pedidos
+        confirmados + este pedido; si pasa el cupo responde 409 `CREDIT_LIMIT_EXCEEDED` con `creditCheck`, salvo que quien confirma
+        tenga `credit_limit:override` y mande `creditOverrideReason`. Después aparta en inventario los bienes con control de stock
+        (servicios y bienes sin control se saltan); si alguno no alcanza, 409 `INSUFFICIENT_STOCK` con `shortages`. Sin el módulo de
+        kardex confirma sin apartar. Si tesorería, el catálogo de módulos o inventario no responden, 503 `DEPENDENCY_UNAVAILABLE`.
+      x-required-permission: sales_order:manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expectedVersion]
+              properties:
+                expectedVersion: { type: integer, minimum: 1 }
+                creditOverrideReason: { type: string, maxLength: 500, nullable: true, description: 'Solo con credit_limit:override' }
+      responses:
+        '200': { description: Confirmado, content: { application/json: { schema: { $ref: '#/components/schemas/Order' } } } }
+        '403': { description: 'FORBIDDEN: falta sales_order:manage, o credit_limit:override para mandar un motivo de liberación' }
+        '404': { description: 'ORDER_NOT_FOUND' }
+        '409':
+          description: 'CREDIT_LIMIT_EXCEEDED (con creditCheck), INSUFFICIENT_STOCK (con shortages), VERSION_CONFLICT o INVALID_ORDER_STATE'
+        '422': { description: 'VALIDATION_ERROR: sin líneas, o la bodega no existe, está desactivada o no hay PRINCIPAL' }
+        '503': { description: 'DEPENDENCY_UNAVAILABLE' }
+
+  /sales/orders/{id}/cancel:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+    post:
+      summary: Anular un pedido confirmado (inventario libera lo apartado; deja de contar contra el cupo)
+      x-required-permission: sales_order:manage
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/ReasonInput' } } }
+      responses:
+        '200': { description: Anulado, content: { application/json: { schema: { $ref: '#/components/schemas/Order' } } } }
+        '404': { description: 'ORDER_NOT_FOUND' }
+        '409': { description: 'INVALID_ORDER_STATE' }
+
+  /sales/orders/{id}/close:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+    post:
+      summary: Cerrar un pedido confirmado (entregado y facturado, o lo pendiente ya no se entrega); libera lo apartado
+      x-required-permission: sales_order:manage
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/ReasonInput' } } }
+      responses:
+        '200': { description: Cerrado, content: { application/json: { schema: { $ref: '#/components/schemas/Order' } } } }
+        '404': { description: 'ORDER_NOT_FOUND' }
+        '409': { description: 'INVALID_ORDER_STATE' }
+
 components:
   responses:
     Unauthorized: { description: 'Falta el contexto del gateway (organización o usuario)' }
@@ -311,5 +483,112 @@ components:
             sentBy: { type: string, format: uuid, nullable: true }
             decidedBy: { type: string, format: uuid, nullable: true }
             decisionReason: { type: string, nullable: true }
+            rowVersion: { type: integer }
+            createdAt: { type: string, format: date-time }
+    OrderStatus:
+      type: string
+      enum: [draft, confirmed, cancelled, closed]
+    OrderInput:
+      type: object
+      required: [customerId, lines]
+      properties:
+        customerId: { type: string, format: uuid, description: Un pedido es siempre de un cliente del catálogo }
+        establishmentId: { type: string, format: uuid, nullable: true }
+        warehouseId: { type: string, format: uuid, nullable: true, description: 'Sin ella, la del establecimiento y, si no hay, la PRINCIPAL' }
+        issueDate: { type: string, format: date, nullable: true, description: Hoy por defecto }
+        promisedDate: { type: string, format: date, nullable: true, description: Fecha comprometida de entrega }
+        deliveryAddress: { type: string, maxLength: 500, nullable: true }
+        notes: { type: string, maxLength: 5000, nullable: true }
+        lines: { type: array, maxItems: 200, items: { $ref: '#/components/schemas/QuoteLineInput' } }
+    ReasonInput:
+      type: object
+      properties:
+        reason: { type: string, maxLength: 500, nullable: true }
+    CreditCheck:
+      type: object
+      description: Con qué cifras se decidió el crédito al confirmar (congelado en el pedido)
+      properties:
+        result: { type: string, enum: [checked, no_module, no_limit] }
+        limitCents: { type: integer, nullable: true }
+        balanceCents: { type: integer, description: Saldo pendiente en cartera (neto de anticipos) }
+        committedCents: { type: integer, description: Otros pedidos confirmados del cliente }
+        orderCents: { type: integer }
+        exposureCents: { type: integer, description: Saldo + comprometido + este pedido }
+        exceeded: { type: boolean }
+        checkedAt: { type: string, format: date-time }
+    OrderSummary:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        number: { type: string, example: PED-2026-000001 }
+        status: { $ref: '#/components/schemas/OrderStatus' }
+        quoteId: { type: string, format: uuid, nullable: true }
+        quoteNumber: { type: string, nullable: true }
+        customerId: { type: string, format: uuid }
+        customerName: { type: string }
+        issueDate: { type: string, format: date }
+        promisedDate: { type: string, format: date, nullable: true }
+        currency: { type: string }
+        totalCents: { type: integer }
+        lineCount: { type: integer }
+        stockStatus: { type: string, enum: [reserved, not_tracked, inventory_off], nullable: true }
+        creditOverridden: { type: boolean }
+        confirmedAt: { type: string, format: date-time, nullable: true }
+        updatedAt: { type: string, format: date-time }
+    Order:
+      allOf:
+        - $ref: '#/components/schemas/OrderSummary'
+        - type: object
+          properties:
+            customer:
+              type: object
+              description: Datos del cliente congelados al guardar
+              properties:
+                businessName: { type: string }
+                tradeName: { type: string, nullable: true }
+                identification: { type: string, nullable: true }
+                email: { type: string, nullable: true }
+                phone: { type: string, nullable: true }
+            establishmentId: { type: string, format: uuid, nullable: true }
+            warehouseId: { type: string, format: uuid, nullable: true }
+            deliveryAddress: { type: string, nullable: true }
+            countryCode: { type: string }
+            notes: { type: string, nullable: true }
+            subtotalCents: { type: integer }
+            discountCents: { type: integer }
+            taxCents: { type: integer }
+            taxTotals: { type: array, items: { type: object } }
+            lines:
+              type: array
+              items:
+                allOf:
+                  - $ref: '#/components/schemas/QuoteLine'
+                  - type: object
+                    properties:
+                      quantityReserved: { type: number, description: Unidades apartadas en inventario al confirmar }
+            creditCheck: { allOf: [{ $ref: '#/components/schemas/CreditCheck' }], nullable: true }
+            creditOverrideBy: { type: string, format: uuid, nullable: true }
+            creditOverrideReason: { type: string, nullable: true }
+            stock:
+              type: object
+              nullable: true
+              properties:
+                status: { type: string, enum: [reserved, not_tracked, inventory_off] }
+                warehouseId: { type: string, format: uuid, nullable: true }
+                skipped:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      productId: { type: string, format: uuid }
+                      reason: { type: string, enum: [not_tracked, unknown_product] }
+            createdBy: { type: string, format: uuid }
+            confirmedBy: { type: string, format: uuid, nullable: true }
+            cancelledAt: { type: string, format: date-time, nullable: true }
+            cancelledBy: { type: string, format: uuid, nullable: true }
+            cancelReason: { type: string, nullable: true }
+            closedAt: { type: string, format: date-time, nullable: true }
+            closedBy: { type: string, format: uuid, nullable: true }
+            closeReason: { type: string, nullable: true }
             rowVersion: { type: integer }
             createdAt: { type: string, format: date-time }

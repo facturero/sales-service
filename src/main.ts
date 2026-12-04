@@ -7,7 +7,9 @@ import { sequelize } from './infrastructure/persistence/sequelize.js';
 import './infrastructure/persistence/models.js';
 import { readOnlyRepositories, SequelizeUnitOfWorkFactory } from './infrastructure/persistence/repositories.js';
 import { HttpCustomerCatalog, HttpProductCatalog, HttpTaxRateCatalog } from './infrastructure/http/catalogs.js';
+import { HttpPluginStatusGateway, HttpReceivablesGateway, HttpStockReservationGateway } from './infrastructure/http/integrations.js';
 import { QuoteUseCases } from './application/use-cases/quote-use-cases.js';
+import { OrderUseCases } from './application/use-cases/order-use-cases.js';
 import { ExpireQuotesUseCase } from './application/use-cases/expire-quotes.js';
 import { createApp } from './interface/http/app.js';
 
@@ -25,9 +27,16 @@ async function main(): Promise<void> {
     customers: new HttpCustomerCatalog(config.CUSTOMER_SERVICE_URL),
   };
 
+  const integrations = {
+    receivables: new HttpReceivablesGateway(config.TREASURY_SERVICE_URL),
+    plugins: new HttpPluginStatusGateway(config.PLUGIN_CATALOG_SERVICE_URL),
+    stock: new HttpStockReservationGateway(config.INVENTORY_SERVICE_URL),
+  };
+
   const app = createApp({
     useCases: {
       quotes: new QuoteUseCases(gateway, readOnlyRepositories, catalogs, clock, ids, config.ORG_TIMEZONE),
+      orders: new OrderUseCases(gateway, readOnlyRepositories, catalogs, integrations, clock, ids, config.ORG_TIMEZONE),
     },
     corsOrigin: config.CORS_ORIGIN,
   });

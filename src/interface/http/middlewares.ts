@@ -2,8 +2,11 @@ import { type Context, type MiddlewareHandler } from 'hono';
 import { runWithActor } from '@facturero/outbox-relay';
 import {
   AppError,
+  CreditLimitExceededError,
   ForbiddenError,
+  InsufficientStockError,
   OrganizationContextRequiredError,
+  QuoteAlreadyOrderedError,
   RevisionAlreadyOpenError,
   UserContextRequiredError,
   VersionConflictError,
@@ -93,6 +96,23 @@ export function errorHandler(err: Error, c: Context): Response {
     // La pantalla abre la versión en borrador que ya existe en vez de dejar a la persona sin salida.
     c.error = undefined;
     return c.json({ code: err.code, message: err.message, revisionId: err.revisionId }, 409);
+  }
+
+  if (err instanceof QuoteAlreadyOrderedError) {
+    // La pantalla abre el pedido que ya existe.
+    c.error = undefined;
+    return c.json({ code: err.code, message: err.message, orderId: err.orderId }, 409);
+  }
+
+  if (err instanceof CreditLimitExceededError) {
+    // Las cifras para que la pantalla explique el porqué y, a quien pueda, le ofrezca liberar el cupo con un motivo.
+    c.error = undefined;
+    return c.json({ code: err.code, message: err.message, creditCheck: err.creditCheck }, 409);
+  }
+
+  if (err instanceof InsufficientStockError) {
+    c.error = undefined;
+    return c.json({ code: err.code, message: err.message, shortages: err.shortages }, 409);
   }
 
   if (err instanceof AppError) {

@@ -1,14 +1,29 @@
 import { Hono, type Context } from 'hono';
 import type { QuoteUseCases } from '../../application/use-cases/quote-use-cases.js';
-import { QuoteNotFoundError } from '../../domain/errors.js';
-import type { Actor, QuoteStatus } from '../../domain/types.js';
+import type { OrderUseCases } from '../../application/use-cases/order-use-cases.js';
+import { OrderNotFoundError, QuoteNotFoundError } from '../../domain/errors.js';
+import type { Actor, OrderStatus, QuoteStatus } from '../../domain/types.js';
 import { requireOrganization, requireUser, type ContextVariables } from './middlewares.js';
-import { quoteDetailDto, quoteDto, quoteSummaryDto } from './serializers.js';
-import { isUuid, parseBody, QUOTE_STATUSES, quoteSchema, rejectQuoteSchema, updateQuoteSchema } from './validators.js';
+import { orderDto, orderSummaryDto, quoteDetailDto, quoteDto, quoteSummaryDto } from './serializers.js';
+import {
+  confirmOrderSchema,
+  fromQuoteSchema,
+  isUuid,
+  ORDER_STATUSES,
+  orderReasonSchema,
+  orderSchema,
+  parseBody,
+  QUOTE_STATUSES,
+  quoteSchema,
+  rejectQuoteSchema,
+  updateOrderSchema,
+  updateQuoteSchema,
+} from './validators.js';
 
 export interface AppDependencies {
   useCases: {
     quotes: QuoteUseCases;
+    orders: OrderUseCases;
   };
   corsOrigin: string;
 }
@@ -28,6 +43,12 @@ function countryOf(c: Context<Env>): string {
 function quoteId(c: Context<Env>): string {
   const value = c.req.param('id');
   if (!isUuid(value)) throw new QuoteNotFoundError();
+  return value;
+}
+
+function orderId(c: Context<Env>): string {
+  const value = c.req.param('id');
+  if (!isUuid(value)) throw new OrderNotFoundError();
   return value;
 }
 
@@ -100,6 +121,70 @@ export function salesRoutes(deps: AppDependencies): Hono<Env> {
   });
 
   r.post('/sales/quotes/:id/revise', async (c) => c.json(quoteDto(await quotes.revise(actorOf(c), quoteId(c))), 201));
+
+  // ── Pedidos (módulo `sales.orders`; ver `sales_order:read`, escribir `sales_order:manage`) ──
+  const { orders } = deps.useCases;
+
+  r.get('/sales/orders', async (c) => {
+    const status = c.req.query('status');
+    const customerId = c.req.query('customerId');
+    const quoteIdFilter = c.req.query('quoteId');
+    const result = await orders.list(
+      actorOf(c),
+      {
+        status: ORDER_STATUSES.includes(status as OrderStatus) ? (status as OrderStatus) : undefined,
+        customerId: isUuid(customerId) ? customerId : undefined,
+        quoteId: isUuid(quoteIdFilter) ? quoteIdFilter : undefined,
+        search: c.req.query('search') || undefined,
+      },
+      page(c),
+    );
+    return c.json({ items: result.items.map(orderSummaryDto), total: result.total });
+  });
+
+  // Antes que `/sales/orders/:id`: «summary» y «from-quote» no son ids.
+  r.get('/sales/orders/summary', async (c) => c.json(await orders.summary(actorOf(c))));
+
+  r.post('/sales/orders/from-quote', async (c) => {
+    const { quoteId: id } = await parseBody(c, fromQuoteSchema);
+    return c.json(orderDto(await orders.createFromQuote(actorOf(c), id)), 201);
+  });
+
+  r.post('/sales/orders', async (c) => {
+    const body = await parseBody(c, orderSchema);
+    return c.json(orderDto(await orders.create(actorOf(c), body, countryOf(c))), 201);
+  });
+
+  r.get('/sales/orders/:id', async (c) => c.json(orderDto(await orders.get(actorOf(c), orderId(c)))));
+
+  r.put('/sales/orders/:id', async (c) => {
+    const id = orderId(c);
+    const { expectedVersion, ...body } = await parseBody(c, updateOrderSchema);
+    return c.json(orderDto(await orders.update(actorOf(c), id, body, expectedVersion, countryOf(c))));
+  });
+
+  r.delete('/sales/orders/:id', async (c) => {
+    await orders.discard(actorOf(c), orderId(c));
+    return c.body(null, 204);
+  });
+
+  r.post('/sales/orders/:id/confirm', async (c) => {
+    const id = orderId(c);
+    const body = await parseBody(c, confirmOrderSchema);
+    return c.json(orderDto(await orders.confirm(actorOf(c), id, body)));
+  });
+
+  r.post('/sales/orders/:id/cancel', async (c) => {
+    const id = orderId(c);
+    const { reason } = await parseBody(c, orderReasonSchema);
+    return c.json(orderDto(await orders.cancel(actorOf(c), id, reason ?? null)));
+  });
+
+  r.post('/sales/orders/:id/close', async (c) => {
+    const id = orderId(c);
+    const { reason } = await parseBody(c, orderReasonSchema);
+    return c.json(orderDto(await orders.close(actorOf(c), id, reason ?? null)));
+  });
 
   return r;
 }

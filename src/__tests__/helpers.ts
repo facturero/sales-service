@@ -1,9 +1,20 @@
-import type { Catalogs, CustomerInfo, ProductInfo, TaxRateInfo, UnitOfWorkGateway, WriteUnitOfWork } from '../application/ports.js';
+import type {
+  Catalogs,
+  CustomerInfo,
+  OrderIntegrations,
+  ProductInfo,
+  StockReservationOutcome,
+  StockReservationRequest,
+  TaxRateInfo,
+  UnitOfWorkGateway,
+  WriteUnitOfWork,
+} from '../application/ports.js';
 import { ExpireQuotesUseCase } from '../application/use-cases/expire-quotes.js';
+import { OrderUseCases } from '../application/use-cases/order-use-cases.js';
 import { QuoteUseCases } from '../application/use-cases/quote-use-cases.js';
-import { CatalogUnavailableError } from '../domain/errors.js';
-import type { DomainEvent, QuoteSummary, Repositories } from '../domain/repositories.js';
-import type { Actor, Quote } from '../domain/types.js';
+import { CatalogUnavailableError, DependencyUnavailableError, InsufficientStockError } from '../domain/errors.js';
+import type { DomainEvent, OrderSummary, QuoteSummary, Repositories } from '../domain/repositories.js';
+import type { Actor, Quote, SalesOrder } from '../domain/types.js';
 import { createApp } from '../interface/http/app.js';
 
 /**
@@ -13,13 +24,15 @@ import { createApp } from '../interface/http/app.js';
  */
 interface State {
   quotes: Map<string, Quote>;
+  orders: Map<string, SalesOrder>;
   sequences: Map<string, number>;
   outbox: DomainEvent[];
 }
 
-const emptyState = (): State => ({ quotes: new Map(), sequences: new Map(), outbox: [] });
+const emptyState = (): State => ({ quotes: new Map(), orders: new Map(), sequences: new Map(), outbox: [] });
 const cloneState = (s: State): State => ({
   quotes: new Map([...s.quotes].map(([k, v]) => [k, structuredClone(v)])),
+  orders: new Map([...s.orders].map(([k, v]) => [k, structuredClone(v)])),
   sequences: new Map(s.sequences),
   outbox: [...s.outbox],
 });
@@ -91,6 +104,63 @@ function repositories(state: () => State): Repositories {
         };
         return s;
       },
+    },
+    orders: {
+      async findById(org, id) {
+        const o = state().orders.get(id);
+        return o && o.organizationId === org ? structuredClone(o) : null;
+      },
+      async findByIdForUpdate(org, id) {
+        const o = state().orders.get(id);
+        return o && o.organizationId === org ? structuredClone(o) : null;
+      },
+      async list(org, filter, page) {
+        const search = filter.search?.trim().toLowerCase();
+        const all = [...state().orders.values()]
+          .filter((o) => o.organizationId === org)
+          .filter((o) => !filter.status || o.status === filter.status)
+          .filter((o) => !filter.customerId || o.customerId === filter.customerId)
+          .filter((o) => !filter.quoteId || o.quoteId === filter.quoteId)
+          .filter((o) => !search || o.number.toLowerCase().includes(search) || o.customer.businessName.toLowerCase().includes(search))
+          .sort((a, b) => b.issueDate.localeCompare(a.issueDate) || b.number.localeCompare(a.number));
+        return { items: all.slice(page.offset, page.offset + page.limit).map((o) => structuredClone(o)), total: all.length };
+      },
+      async findActiveByQuote(org, quoteId) {
+        const o = [...state().orders.values()].find((x) => x.organizationId === org && x.quoteId === quoteId && x.status !== 'cancelled');
+        return o ? structuredClone(o) : null;
+      },
+      async committedForCustomer(org, customerId, excludeOrderId) {
+        return [...state().orders.values()]
+          .filter((o) => o.organizationId === org && o.customerId === customerId && o.status === 'confirmed' && o.id !== excludeOrderId)
+          .reduce((a, o) => a + o.totalCents, 0);
+      },
+      async save(o) {
+        state().orders.set(o.id, structuredClone(o));
+      },
+      async delete(org, id) {
+        const o = state().orders.get(id);
+        if (o && o.organizationId === org) state().orders.delete(id);
+      },
+      async summary(org, range) {
+        const mine = [...state().orders.values()].filter((o) => o.organizationId === org);
+        const count = (st: string) => mine.filter((o) => o.status === st).length;
+        const s: OrderSummary = {
+          draft: count('draft'),
+          confirmed: count('confirmed'),
+          cancelled: count('cancelled'),
+          closed: count('closed'),
+          confirmedTotalCents: mine.filter((o) => o.status === 'confirmed').reduce((a, o) => a + o.totalCents, 0),
+          overdue: mine.filter((o) => o.status === 'confirmed' && o.promisedDate !== null && o.promisedDate < range.today).length,
+          confirmedThisMonthCents: mine
+            .filter((o) => (o.status === 'confirmed' || o.status === 'closed') && o.confirmedAt && o.confirmedAt >= range.confirmedSince)
+            .reduce((a, o) => a + o.totalCents, 0),
+        };
+        return s;
+      },
+    },
+    // En memoria no hay concurrencia real: el cerrojo por cliente es de MySQL (ver persistence-guard.test.ts).
+    creditLocks: {
+      async lock() {},
     },
     sequences: {
       async next(org, docType, year) {
@@ -185,6 +255,64 @@ export class FakeCatalogs implements Catalogs {
   };
 }
 
+// ── Integraciones falsas del pedido (tesorería, módulos, inventario) ────────
+
+export const RECEIVABLES = 'finance.accounts_receivable_payable';
+
+export class FakeIntegrations implements OrderIntegrations {
+  /** Módulos activos por organización (todas iguales en las pruebas). */
+  activePlugins = new Set<string>([RECEIVABLES]);
+  pluginsDown = false;
+  /** Cupo y saldo por cliente; sin entrada = sin condiciones de crédito. */
+  credit = new Map<string, { limitCents: number | null; balanceCents: number }>();
+  treasuryDown = false;
+  /** Disponible por producto (los que no están aquí no llevan stock). */
+  available = new Map<string, number>();
+  inventoryActive = true;
+  inventoryDown = false;
+  readonly reserveCalls: StockReservationRequest[] = [];
+  readonly releaseCalls: string[] = [];
+
+  readonly plugins = {
+    isActive: async (_org: string, code: string) => {
+      if (this.pluginsDown) throw new DependencyUnavailableError();
+      return this.activePlugins.has(code);
+    },
+  };
+
+  readonly receivables = {
+    creditOf: async (_org: string, customerId: string) => {
+      if (this.treasuryDown) throw new DependencyUnavailableError();
+      return this.credit.get(customerId) ?? { limitCents: null, balanceCents: 0 };
+    },
+  };
+
+  readonly stock = {
+    reserve: async (_org: string, req: StockReservationRequest): Promise<StockReservationOutcome> => {
+      if (this.inventoryDown) throw new DependencyUnavailableError();
+      this.reserveCalls.push(structuredClone(req));
+      if (!this.inventoryActive) {
+        return { inventoryActive: false, warehouseId: null, reserved: [], skipped: req.lines.map((l) => ({ productId: l.productId, reason: 'not_tracked' })) };
+      }
+      const shortages = req.lines
+        .filter((l) => this.available.has(l.productId) && l.quantity > this.available.get(l.productId)!)
+        .map((l) => ({ productId: l.productId, productName: l.productId, requested: l.quantity.toFixed(4), available: this.available.get(l.productId)!.toFixed(4) }));
+      if (shortages.length) throw new InsufficientStockError(shortages);
+      return {
+        inventoryActive: true,
+        warehouseId: req.warehouseId ?? WAREHOUSE,
+        reserved: req.lines.filter((l) => this.available.has(l.productId)).map((l) => ({ productId: l.productId, quantity: l.quantity.toFixed(4) })),
+        skipped: req.lines.filter((l) => !this.available.has(l.productId)).map((l) => ({ productId: l.productId, reason: 'not_tracked' })),
+      };
+    },
+    release: async (_org: string, orderId: string) => {
+      this.releaseCalls.push(orderId);
+    },
+  };
+}
+
+export const WAREHOUSE = '99999999-0000-4000-8000-000000000001';
+
 // ── Actores ──────────────────────────────────────────────────────────────────
 
 export const ORG = '11111111-1111-4111-8111-111111111111';
@@ -194,6 +322,19 @@ export const BETO = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 
 export const seller = (userId: string, org = ORG): Actor => ({ organizationId: org, userId, permissions: ['quote:read', 'quote:manage'] });
 export const reader = (userId: string, org = ORG): Actor => ({ organizationId: org, userId, permissions: ['quote:read'] });
+/** Vendedor con pedidos (sin poder liberar el cupo). */
+export const orderSeller = (userId: string, org = ORG): Actor => ({
+  organizationId: org,
+  userId,
+  permissions: ['quote:read', 'quote:manage', 'sales_order:read', 'sales_order:manage'],
+});
+/** Administrador: además libera el cupo de crédito. */
+export const orderAdmin = (userId: string, org = ORG): Actor => ({
+  organizationId: org,
+  userId,
+  permissions: ['quote:read', 'quote:manage', 'sales_order:read', 'sales_order:manage', 'credit_limit:override'],
+});
+export const orderReader = (userId: string, org = ORG): Actor => ({ organizationId: org, userId, permissions: ['sales_order:read'] });
 
 export function setup(startAt = '2026-12-02T15:00:00Z') {
   const store = new InMemoryStore();
@@ -209,10 +350,12 @@ export function setup(startAt = '2026-12-02T15:00:00Z') {
   const setNow = (iso: string) => {
     now = new Date(iso);
   };
+  const integrations = new FakeIntegrations();
   const quotes = new QuoteUseCases(store, store.repos, catalogs, clock, ids);
+  const orders = new OrderUseCases(store, store.repos, catalogs, integrations, clock, ids);
   const expire = new ExpireQuotesUseCase(store, clock);
-  const app = createApp({ useCases: { quotes }, corsOrigin: '*' }, { log: false });
-  return { store, catalogs, quotes, expire, app, clock, setNow };
+  const app = createApp({ useCases: { quotes, orders }, corsOrigin: '*' }, { log: false });
+  return { store, catalogs, integrations, quotes, orders, expire, app, clock, setNow };
 }
 
 /** Petición HTTP como la reenvía el gateway (cabeceras de contexto). */

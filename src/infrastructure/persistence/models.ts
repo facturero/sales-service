@@ -143,6 +143,139 @@ QuoteLineModel.init(
 
 QuoteModel.hasMany(QuoteLineModel, { foreignKey: 'quote_id', as: 'lines' });
 
+// ── Pedidos (migrations/20261204100000-create-sales-orders.cjs) ─────────────
+
+export class SalesOrderModel extends Model<InferAttributes<SalesOrderModel>, InferCreationAttributes<SalesOrderModel>> {
+  declare id: string;
+  declare organization_id: string;
+  declare number: string;
+  declare status: string;
+  declare quote_id: string | null;
+  declare quote_number: string | null;
+  declare customer_id: string;
+  declare customer_snapshot: unknown;
+  declare establishment_id: string | null;
+  declare warehouse_id: string | null;
+  declare issue_date: string;
+  declare promised_date: string | null;
+  declare delivery_address: string | null;
+  declare currency: string;
+  declare country_code: string;
+  declare notes: string | null;
+  declare subtotal_cents: number;
+  declare discount_cents: number;
+  declare tax_cents: number;
+  declare total_cents: number;
+  declare tax_totals: unknown;
+  declare credit_check: unknown;
+  declare credit_override_by: string | null;
+  declare credit_override_reason: string | null;
+  declare stock_info: unknown;
+  declare created_by: string;
+  declare confirmed_at: Date | null;
+  declare confirmed_by: string | null;
+  declare cancelled_at: Date | null;
+  declare cancelled_by: string | null;
+  declare cancel_reason: string | null;
+  declare closed_at: Date | null;
+  declare closed_by: string | null;
+  declare close_reason: string | null;
+  declare row_version: number;
+  declare created_at: Date;
+  declare updated_at: Date;
+}
+
+SalesOrderModel.init(
+  {
+    id: { type: DataTypes.CHAR(36), primaryKey: true },
+    organization_id: { type: DataTypes.CHAR(36), allowNull: false },
+    number: { type: DataTypes.STRING(30), allowNull: false },
+    status: { type: DataTypes.STRING(20), allowNull: false },
+    quote_id: { type: DataTypes.CHAR(36), allowNull: true },
+    quote_number: { type: DataTypes.STRING(40), allowNull: true },
+    customer_id: { type: DataTypes.CHAR(36), allowNull: false },
+    customer_snapshot: { type: DataTypes.JSON, allowNull: false },
+    establishment_id: { type: DataTypes.CHAR(36), allowNull: true },
+    warehouse_id: { type: DataTypes.CHAR(36), allowNull: true },
+    issue_date: { type: DataTypes.DATEONLY, allowNull: false },
+    promised_date: { type: DataTypes.DATEONLY, allowNull: true },
+    delivery_address: { type: DataTypes.STRING(500), allowNull: true },
+    currency: { type: DataTypes.CHAR(3), allowNull: false },
+    country_code: { type: DataTypes.CHAR(2), allowNull: false },
+    notes: { type: DataTypes.TEXT, allowNull: true },
+    subtotal_cents: { type: DataTypes.BIGINT, allowNull: false },
+    discount_cents: { type: DataTypes.BIGINT, allowNull: false },
+    tax_cents: { type: DataTypes.BIGINT, allowNull: false },
+    total_cents: { type: DataTypes.BIGINT, allowNull: false },
+    tax_totals: { type: DataTypes.JSON, allowNull: false },
+    credit_check: { type: DataTypes.JSON, allowNull: true },
+    credit_override_by: { type: DataTypes.CHAR(36), allowNull: true },
+    credit_override_reason: { type: DataTypes.STRING(500), allowNull: true },
+    stock_info: { type: DataTypes.JSON, allowNull: true },
+    created_by: { type: DataTypes.CHAR(36), allowNull: false },
+    confirmed_at: { type: DataTypes.DATE, allowNull: true },
+    confirmed_by: { type: DataTypes.CHAR(36), allowNull: true },
+    cancelled_at: { type: DataTypes.DATE, allowNull: true },
+    cancelled_by: { type: DataTypes.CHAR(36), allowNull: true },
+    cancel_reason: { type: DataTypes.STRING(500), allowNull: true },
+    closed_at: { type: DataTypes.DATE, allowNull: true },
+    closed_by: { type: DataTypes.CHAR(36), allowNull: true },
+    close_reason: { type: DataTypes.STRING(500), allowNull: true },
+    row_version: { type: DataTypes.INTEGER, allowNull: false },
+    created_at: { type: DataTypes.DATE, allowNull: false },
+    updated_at: { type: DataTypes.DATE, allowNull: false },
+  },
+  { sequelize, tableName: 'sales_orders', timestamps: false },
+);
+
+export class SalesOrderLineModel extends Model<InferAttributes<SalesOrderLineModel>, InferCreationAttributes<SalesOrderLineModel>> {
+  declare id: string;
+  declare order_id: string;
+  declare position: number;
+  declare product_id: string;
+  declare product_name: string;
+  declare sku: string | null;
+  declare description: string;
+  // DECIMAL: Sequelize lo devuelve como texto.
+  declare quantity: string;
+  declare quantity_reserved: string;
+  declare entered_unit_price_cents: number;
+  declare entered_discount_cents: number;
+  declare price_includes_tax: boolean;
+  declare unit_price_cents: number;
+  declare discount_cents: number;
+  declare subtotal_cents: number;
+  declare tax_cents: number;
+  declare total_cents: number;
+  declare taxes: unknown;
+}
+
+SalesOrderLineModel.init(
+  {
+    id: { type: DataTypes.CHAR(36), primaryKey: true },
+    order_id: { type: DataTypes.CHAR(36), allowNull: false },
+    position: { type: DataTypes.INTEGER, allowNull: false },
+    product_id: { type: DataTypes.CHAR(36), allowNull: false },
+    product_name: { type: DataTypes.STRING(255), allowNull: false },
+    sku: { type: DataTypes.STRING(100), allowNull: true },
+    description: { type: DataTypes.STRING(500), allowNull: false },
+    quantity: { type: DataTypes.DECIMAL(18, 6), allowNull: false },
+    quantity_reserved: { type: DataTypes.DECIMAL(18, 6), allowNull: false },
+    entered_unit_price_cents: { type: DataTypes.BIGINT, allowNull: false },
+    entered_discount_cents: { type: DataTypes.BIGINT, allowNull: false },
+    price_includes_tax: { type: DataTypes.BOOLEAN, allowNull: false },
+    unit_price_cents: { type: DataTypes.BIGINT, allowNull: false },
+    discount_cents: { type: DataTypes.BIGINT, allowNull: false },
+    subtotal_cents: { type: DataTypes.BIGINT, allowNull: false },
+    tax_cents: { type: DataTypes.BIGINT, allowNull: false },
+    total_cents: { type: DataTypes.BIGINT, allowNull: false },
+    taxes: { type: DataTypes.JSON, allowNull: false },
+  },
+  { sequelize, tableName: 'sales_order_lines', timestamps: false },
+);
+
+SalesOrderModel.hasMany(SalesOrderLineModel, { foreignKey: 'order_id', as: 'lines' });
+
 // ── Outbox ───────────────────────────────────────────────────────────────────
 
 export class OutboxModel extends Model<InferAttributes<OutboxModel>, InferCreationAttributes<OutboxModel>> {

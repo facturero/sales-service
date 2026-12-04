@@ -101,6 +101,13 @@ spec:
               value: "http://tax-service:3005"
             - name: CUSTOMER_SERVICE_URL
               value: "http://customer-service-node:3004"
+            # Pedidos (entregable 2): cupo en tesorería, módulos activos y reservas de stock.
+            - name: TREASURY_SERVICE_URL
+              value: "http://treasury-service-node:3018"
+            - name: PLUGIN_CATALOG_SERVICE_URL
+              value: "http://plugin-catalog-service:3011"
+            - name: INVENTORY_SERVICE_URL
+              value: "http://inventory-service-node:3013"
             - name: OTEL_SERVICE_NAME
               value: "sales-service"
             - name: OTEL_EXPORTER_OTLP_ENDPOINT

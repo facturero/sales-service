@@ -4,8 +4,9 @@ info:
   version: 1.0.0
   description: >-
     sales-service PUBLICA estos eventos en el exchange `crm.events` (patrón Outbox, @facturero/outbox-relay). En el entregable 1
-    (cotizaciones) no consume nada. Todo payload lleva `organizationId` y, añadidos por el relay, actor, IP y request-id. Los importes van
-    en centavos como número. Hoy los consume la bitácora de auditoría (`audit.event.sales_*` en el frontend).
+    (cotizaciones) y el 2 (pedidos) no consume nada. Todo payload lleva `organizationId` y, añadidos por el relay, actor, IP y request-id. Los importes van
+    en centavos como número. Los consume la bitácora de auditoría (`audit.event.sales_*` en el frontend); inventory-service consume
+    `sales.order.confirmed` (la reserva provisional pasa a permanente), `sales.order.cancelled` y `sales.order.closed` (libera lo apartado).
 channels:
   sales.quote.created:
     publish:
@@ -77,8 +78,105 @@ channels:
     publish:
       summary: Una enviada pasó su fecha de validez sin decisión (proceso horario)
       message: { payload: { $ref: '#/components/schemas/QuotePayload' } }
+  sales.order.created:
+    publish:
+      summary: Se creó un pedido en borrador (directo o desde una cotización aceptada)
+      message:
+        payload:
+          allOf:
+            - $ref: '#/components/schemas/OrderPayload'
+            - type: object
+              properties:
+                lineCount: { type: integer }
+  sales.order.updated:
+    publish:
+      summary: Se guardaron cambios en un borrador
+      message:
+        payload:
+          allOf:
+            - $ref: '#/components/schemas/OrderPayload'
+            - type: object
+              properties:
+                lineCount: { type: integer }
+  sales.order.discarded:
+    publish:
+      summary: Se descartó un borrador
+      message: { payload: { $ref: '#/components/schemas/OrderPayload' } }
+  sales.order.confirmed:
+    publish:
+      summary: Se confirmó un pedido (cupo revisado y stock apartado)
+      description: >
+        inventory-service lo lee: con `reservationWarehouseId` vuelve permanente la reserva provisional que se hizo al confirmar (o la
+        rehace si venció). Sin él (no se apartó nada) no hace nada.
+      message:
+        payload:
+          allOf:
+            - $ref: '#/components/schemas/OrderPayload'
+            - type: object
+              properties:
+                confirmedBy: { type: string, format: uuid }
+                reservationWarehouseId: { type: string, format: uuid, nullable: true }
+                creditResult: { type: string, enum: [checked, no_module, no_limit], nullable: true }
+                creditOverridden: { type: boolean }
+                lines:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      productId: { type: string, format: uuid }
+                      quantity: { type: number }
+  sales.order.credit_overridden:
+    publish:
+      summary: Un pedido que pasaba el cupo de crédito se confirmó igual, con motivo (credit_limit:override)
+      message:
+        payload:
+          allOf:
+            - $ref: '#/components/schemas/OrderPayload'
+            - type: object
+              properties:
+                overriddenBy: { type: string, format: uuid }
+                reason: { type: string }
+                limitCents: { type: integer }
+                exposureCents: { type: integer }
+  sales.order.cancelled:
+    publish:
+      summary: Se anuló un pedido confirmado (inventario libera lo apartado)
+      message:
+        payload:
+          allOf:
+            - $ref: '#/components/schemas/OrderPayload'
+            - type: object
+              properties:
+                cancelledBy: { type: string, format: uuid }
+                reason: { type: string, nullable: true }
+  sales.order.closed:
+    publish:
+      summary: Se cerró un pedido confirmado (inventario libera lo que quede apartado)
+      message:
+        payload:
+          allOf:
+            - $ref: '#/components/schemas/OrderPayload'
+            - type: object
+              properties:
+                closedBy: { type: string, format: uuid }
+                reason: { type: string, nullable: true }
 components:
   schemas:
+    OrderPayload:
+      type: object
+      required: [organizationId, orderId, number, status, customerId]
+      properties:
+        organizationId: { type: string, format: uuid }
+        orderId: { type: string, format: uuid }
+        number: { type: string, example: PED-2026-000001 }
+        status: { type: string, enum: [draft, confirmed, cancelled, closed] }
+        quoteId: { type: string, format: uuid, nullable: true }
+        customerId: { type: string, format: uuid }
+        customerName: { type: string }
+        establishmentId: { type: string, format: uuid, nullable: true }
+        warehouseId: { type: string, format: uuid, nullable: true }
+        totalCents: { type: integer }
+        currency: { type: string }
     QuotePayload:
       type: object
       required: [organizationId, quoteId, number, version, status]

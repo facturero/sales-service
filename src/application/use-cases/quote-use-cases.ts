@@ -1,18 +1,15 @@
 import {
-  CustomerNotFoundError,
   ForbiddenError,
   InvalidQuoteStateError,
-  ProductDisabledError,
-  ProductNotFoundError,
   QuoteNotFoundError,
   RevisionAlreadyOpenError,
   ValidationError,
   VersionConflictError,
   type ErrorDetail,
 } from '../../domain/errors.js';
-import { documentTotals, priceLine, type PriceProblem } from '../../domain/pricing.js';
+import { documentTotals } from '../../domain/pricing.js';
 import type { QuoteFilter, QuoteSummary, Repositories } from '../../domain/repositories.js';
-import type { Actor, CustomerSnapshot, Quote, QuoteLine, QuoteStatus } from '../../domain/types.js';
+import type { Actor, Quote, QuoteStatus } from '../../domain/types.js';
 import { addDays, calendarDate, daysBetween, startOfDay } from '../dates.js';
 import {
   quoteAcceptedEvent,
@@ -23,7 +20,8 @@ import {
   quoteSentEvent,
   quoteUpdatedEvent,
 } from '../events.js';
-import { inTransaction, type Catalogs, type Clock, type IdGenerator, type ProductInfo, type UnitOfWorkGateway } from '../ports.js';
+import { clean, customerSnapshot, priceLines, type DocumentLineInput } from '../document-lines.js';
+import { inTransaction, type Catalogs, type Clock, type IdGenerator, type UnitOfWorkGateway } from '../ports.js';
 
 export const QUOTE_READ = 'quote:read';
 export const QUOTE_MANAGE = 'quote:manage';
@@ -33,14 +31,7 @@ export const DEFAULT_VALIDITY_DAYS = 15;
 /** Tope de líneas: una cotización más larga es un catálogo, y el borrador de factura tampoco la aceptaría de una vez. */
 export const MAX_LINES = 200;
 
-export interface QuoteLineInput {
-  productId: string;
-  description?: string | null;
-  quantity: number;
-  /** Texto decimal, como el que recibe billing (`"11.50"`). */
-  unitPrice: string;
-  discountCents?: number;
-}
+export type QuoteLineInput = DocumentLineInput;
 
 export interface QuoteInput {
   customerId?: string | null;
@@ -60,13 +51,7 @@ export interface QuoteDetail {
   versions: { id: string; version: number; status: QuoteStatus; totalCents: number; sentAt: Date | null }[];
 }
 
-const PROBLEM_MESSAGE: Record<PriceProblem, string> = {
-  QUANTITY: 'La cantidad debe ser mayor que cero.',
-  UNIT_PRICE: 'El precio unitario debe ser mayor que cero.',
-  DISCOUNT: 'El descuento no puede ser negativo ni mayor que el subtotal de la línea.',
-};
-
-function ensure(actor: Actor, permission: string): void {
+export function ensure(actor: Actor, permission: string): void {
   if (!actor.permissions.includes(permission)) throw new ForbiddenError();
 }
 
@@ -127,8 +112,8 @@ export class QuoteUseCases {
     // Lo externo (productos, impuestos, cliente) se consulta ANTES de abrir la transacción: no se retiene una fila bloqueada esperando
     // a otro servicio.
     const [lines, customer] = await Promise.all([
-      this.priceLines(actor.organizationId, countryCode, input.lines),
-      this.customerSnapshot(actor.organizationId, input.customerId ?? null),
+      priceLines(this.catalogs, this.ids, actor.organizationId, countryCode, input.lines),
+      customerSnapshot(this.catalogs, actor.organizationId, input.customerId ?? null),
     ]);
     const now = this.clock();
 
@@ -182,8 +167,8 @@ export class QuoteUseCases {
     const validUntil = input.validUntil ?? current.validUntil;
     this.checkHeader(input, issueDate, validUntil);
     const [lines, customer] = await Promise.all([
-      this.priceLines(actor.organizationId, countryCode, input.lines),
-      this.customerSnapshot(actor.organizationId, input.customerId ?? null),
+      priceLines(this.catalogs, this.ids, actor.organizationId, countryCode, input.lines),
+      customerSnapshot(this.catalogs, actor.organizationId, input.customerId ?? null),
     ]);
 
     return inTransaction(this.gateway, async (uow) => {
@@ -354,69 +339,5 @@ export class QuoteUseCases {
     if (input.lines.length > MAX_LINES) details.push({ field: 'lines', message: `Una cotización admite hasta ${MAX_LINES} líneas.` });
     if (details.length) throw new ValidationError(details);
   }
-
-  private async customerSnapshot(organizationId: string, customerId: string | null): Promise<CustomerSnapshot | null> {
-    if (!customerId) return null;
-    const c = await this.catalogs.customers.findById(organizationId, customerId);
-    if (!c) throw new CustomerNotFoundError();
-    return { businessName: c.businessName, tradeName: c.tradeName, identification: c.identification, email: c.email, phone: c.phone };
-  }
-
-  private async priceLines(organizationId: string, countryCode: string, inputs: QuoteLineInput[]): Promise<QuoteLine[]> {
-    // Un producto repetido en varias líneas se consulta una vez. Todas a la vez con Promise.all: si una falla, las demás no quedan
-    // como promesas rechazadas sin nadie que las espere.
-    const productIds = [...new Set(inputs.map((i) => i.productId))];
-    const found = await Promise.all(productIds.map((productId) => this.catalogs.products.findById(organizationId, productId)));
-    const resolved = new Map<string, ProductInfo>();
-    for (const [index, productId] of productIds.entries()) {
-      const product = found[index];
-      if (!product) throw new ProductNotFoundError(productId);
-      if (product.status !== 'active') throw new ProductDisabledError(product.name);
-      resolved.set(productId, product);
-    }
-
-    const details: ErrorDetail[] = [];
-    const lines: QuoteLine[] = [];
-    for (const [index, input] of inputs.entries()) {
-      const product = resolved.get(input.productId)!;
-      const taxes = await Promise.all(
-        product.taxes.map(async (t) => {
-          const rate = await this.catalogs.taxRates.findRate(countryCode, t.taxRateId);
-          return { taxRateId: t.taxRateId, kind: t.kind, rate: rate ? rate.percentage : '0' };
-        }),
-      );
-      const priced = priceLine({
-        quantity: input.quantity,
-        unitPrice: input.unitPrice,
-        discountCents: input.discountCents ?? 0,
-        priceIncludesTax: product.priceIncludesTax,
-        taxes,
-      });
-      if (!priced.ok) {
-        const field = priced.problem === 'QUANTITY' ? 'quantity' : priced.problem === 'UNIT_PRICE' ? 'unitPrice' : 'discountCents';
-        details.push({ field: `lines.${index}.${field}`, message: PROBLEM_MESSAGE[priced.problem] });
-        continue;
-      }
-      lines.push({
-        id: this.ids(),
-        position: index,
-        productId: product.id,
-        productName: product.name,
-        sku: product.sku,
-        // Sin descripción vale el nombre del catálogo, igual que en billing.
-        description: clean(input.description) ?? product.name,
-        quantity: input.quantity,
-        priceIncludesTax: product.priceIncludesTax,
-        ...priced.line,
-      });
-    }
-    if (details.length) throw new ValidationError(details);
-    return lines;
-  }
-}
-
-function clean(value: string | null | undefined): string | null {
-  const v = value?.trim();
-  return v ? v : null;
 }
 

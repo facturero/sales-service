@@ -84,3 +84,48 @@ export interface Catalogs {
   taxRates: TaxRateCatalog;
   customers: CustomerCatalog;
 }
+
+// ── Integraciones del pedido (crédito, módulos, stock) ──────────────────────
+
+/** Saldo y cupo del cliente según tesorería. LANZA `DependencyUnavailableError` si tesorería no responde. */
+export interface ReceivablesGateway {
+  /** `limitCents: null` = el cliente no tiene cupo configurado. */
+  creditOf(organizationId: string, customerId: string): Promise<{ limitCents: number | null; balanceCents: number }>;
+}
+
+/** ¿La organización tiene activo un módulo? LANZA `DependencyUnavailableError` si el catálogo de módulos no responde. */
+export interface PluginStatusGateway {
+  isActive(organizationId: string, pluginCode: string): Promise<boolean>;
+}
+
+export interface StockReservationRequest {
+  orderId: string;
+  warehouseId: string | null;
+  establishmentId: string | null;
+  lines: { productId: string; quantity: number }[];
+  /** Plazo de la reserva provisional: si la confirmación no termina, inventario la libera sola. */
+  ttlSeconds: number;
+}
+
+export interface StockReservationOutcome {
+  inventoryActive: boolean;
+  warehouseId: string | null;
+  reserved: { productId: string; quantity: string }[];
+  skipped: { productId: string; reason: string }[];
+}
+
+/**
+ * Reservas en inventory-service. `reserve` LANZA `InsufficientStockError` (con los productos que no alcanzan), `ValidationError` (bodega
+ * que no existe o está desactivada) o `DependencyUnavailableError`. `release` no lanza por un fallo de red: lo registra, y la reserva
+ * provisional vence sola.
+ */
+export interface StockReservationGateway {
+  reserve(organizationId: string, request: StockReservationRequest): Promise<StockReservationOutcome>;
+  release(organizationId: string, orderId: string): Promise<void>;
+}
+
+export interface OrderIntegrations {
+  receivables: ReceivablesGateway;
+  plugins: PluginStatusGateway;
+  stock: StockReservationGateway;
+}

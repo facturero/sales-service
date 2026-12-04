@@ -1,4 +1,4 @@
-import type { Quote, QuoteStatus } from './types.js';
+import type { OrderStatus, Quote, QuoteStatus, SalesOrder } from './types.js';
 
 export interface DomainEvent {
   eventId: string;
@@ -56,7 +56,51 @@ export interface QuoteRepository {
   summary(organizationId: string, range: { today: string; expiringUntil: string; acceptedSince: Date }): Promise<QuoteSummary>;
 }
 
-export type SequenceDocType = 'quote';
+export interface OrderFilter {
+  status?: OrderStatus;
+  customerId?: string;
+  quoteId?: string;
+  /** Busca en número o cliente. */
+  search?: string;
+}
+
+export interface OrderSummary {
+  draft: number;
+  confirmed: number;
+  cancelled: number;
+  closed: number;
+  /** Suma de los confirmados (lo comprometido con clientes, sin facturar). */
+  confirmedTotalCents: number;
+  /** Confirmados con fecha comprometida ya pasada. */
+  overdue: number;
+  /** Total confirmado desde `confirmedSince` (el mes en curso). */
+  confirmedThisMonthCents: number;
+}
+
+export interface OrderRepository {
+  findById(organizationId: string, id: string): Promise<SalesOrder | null>;
+  /** Con bloqueo de fila (`FOR UPDATE`): la lectura que decide la versión y el estado antes de escribir. */
+  findByIdForUpdate(organizationId: string, id: string): Promise<SalesOrder | null>;
+  list(organizationId: string, filter: OrderFilter, page: { limit: number; offset: number }): Promise<{ items: SalesOrder[]; total: number }>;
+  /** El pedido vigente (no anulado) que salió de una cotización, si lo hay: de una cotización sale un solo pedido a la vez. */
+  findActiveByQuote(organizationId: string, quoteId: string): Promise<SalesOrder | null>;
+  /** Suma de los pedidos confirmados del cliente, sin contar `excludeOrderId`: lo comprometido que cuenta contra el cupo. */
+  committedForCustomer(organizationId: string, customerId: string, excludeOrderId: string): Promise<number>;
+  /** Inserta o actualiza por clave primaria, reemplazando las líneas. */
+  save(order: SalesOrder): Promise<void>;
+  delete(organizationId: string, id: string): Promise<void>;
+  summary(organizationId: string, range: { today: string; confirmedSince: Date }): Promise<OrderSummary>;
+}
+
+/**
+ * Cerrojo por cliente para el cupo: dos confirmaciones del mismo cliente a la vez se hacen una detrás de otra, así la segunda ve
+ * comprometida la primera. Sin él, las dos leerían lo mismo y juntas pasarían el cupo que cada una respetaba sola.
+ */
+export interface CreditLockRepository {
+  lock(organizationId: string, customerId: string): Promise<void>;
+}
+
+export type SequenceDocType = 'quote' | 'order';
 
 export interface SequenceRepository {
   /** Siguiente número del año para el tipo de documento, con bloqueo: dos cotizaciones simultáneas nunca comparten número. */
@@ -69,6 +113,8 @@ export interface OutboxRepository {
 
 export interface Repositories {
   quotes: QuoteRepository;
+  orders: OrderRepository;
+  creditLocks: CreditLockRepository;
   sequences: SequenceRepository;
   outbox: OutboxRepository;
 }

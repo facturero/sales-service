@@ -2,7 +2,8 @@ import type { Context } from 'hono';
 import { z } from 'zod';
 import { ValidationError } from '../../domain/errors.js';
 import { MAX_LINES } from '../../application/use-cases/quote-use-cases.js';
-import type { QuoteStatus } from '../../domain/types.js';
+import { MAX_ORDER_LINES } from '../../application/use-cases/order-use-cases.js';
+import type { OrderStatus, QuoteStatus } from '../../domain/types.js';
 
 const uuid = z.string().guid();
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Fecha inválida (AAAA-MM-DD).');
@@ -42,6 +43,37 @@ export const updateQuoteSchema = quoteSchema.extend({
 export const rejectQuoteSchema = z.object({
   reason: optionalText(500),
 });
+
+export const orderSchema = z.object({
+  customerId: uuid,
+  establishmentId: uuid.nullable().optional(),
+  warehouseId: uuid.nullable().optional(),
+  issueDate: date.nullable().optional(),
+  promisedDate: date.nullable().optional(),
+  deliveryAddress: optionalText(500),
+  notes: optionalText(5_000),
+  lines: z.array(line).max(MAX_ORDER_LINES, `Un pedido admite hasta ${MAX_ORDER_LINES} líneas.`),
+});
+
+export const updateOrderSchema = orderSchema.extend({
+  expectedVersion: z.number().int().positive(),
+});
+
+export const fromQuoteSchema = z.object({
+  quoteId: uuid,
+});
+
+export const confirmOrderSchema = z.object({
+  expectedVersion: z.number().int().positive(),
+  /** Solo con `credit_limit:override`: confirmar aunque pase el cupo, con el motivo que queda en la bitácora. */
+  creditOverrideReason: optionalText(500),
+});
+
+export const orderReasonSchema = z.object({
+  reason: optionalText(500),
+});
+
+export const ORDER_STATUSES: OrderStatus[] = ['draft', 'confirmed', 'cancelled', 'closed'];
 
 export const QUOTE_STATUSES: QuoteStatus[] = ['draft', 'sent', 'accepted', 'rejected', 'expired', 'superseded'];
 

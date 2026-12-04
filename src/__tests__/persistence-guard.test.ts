@@ -38,3 +38,20 @@ describe('las lecturas que deciden algo antes de escribir llevan bloqueo', () =>
     expect(/skipLocked:\s*true/.test(cuerpo('findExpiredSent'))).toBe(true);
   });
 });
+
+describe('pedidos: las lecturas que deciden llevan bloqueo', () => {
+  const seccion = (desde: string, hasta: string) => codigo.slice(codigo.indexOf(desde), codigo.indexOf(hasta));
+
+  it('el pedido se relee con FOR UPDATE antes de confirmar, editar, anular o cerrar', () => {
+    const repo = seccion('function orderRepository', 'function creditLockRepository');
+    const metodo = repo.slice(repo.indexOf('async findByIdForUpdate('), repo.indexOf('async list('));
+    expect(/lock:\s*tx\.LOCK\.UPDATE/.test(metodo)).toBe(true);
+  });
+
+  it('el cerrojo del cupo bloquea la fila del cliente hasta el commit', () => {
+    // Sin él, dos confirmaciones del mismo cliente leen el mismo comprometido y juntas pasan el cupo que cada una respetaba.
+    const repo = seccion('function creditLockRepository', 'function sequenceRepository');
+    expect(/FOR UPDATE/.test(repo)).toBe(true);
+    expect(/INSERT IGNORE/.test(repo)).toBe(true);
+  });
+});
